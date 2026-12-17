@@ -7,20 +7,15 @@
 
 ## Установка профилей
 
-После публикации подставьте имя владельца GitHub вместо `OWNER`. Эта команда
-скачивает и выполняет скрипт из текущей ветки `main`, поэтому используйте её
-только для репозитория, которому доверяете. Вариант с отдельным скачиванием
-не продолжит работу при ошибке `curl`. Аргумент `nv410m-install` занимает `$0`,
-имя владельца передаётся в `$1`:
+Команда скачивает `install.sh` из ветки `main` репозитория
+[`insp1rerotten/nv410m-linux`](https://github.com/insp1rerotten/nv410m-linux)
+и запускает его только после успешной загрузки непустого файла:
 
 ```sh
-owner=OWNER
-installer=$(curl -fsSL "https://raw.githubusercontent.com/$owner/nv410m-linux/main/install.sh") &&
-    [ -n "$installer" ] &&
-    sh -c "$installer" nv410m-install "$owner"
+installer=$(curl -fsSL https://raw.githubusercontent.com/insp1rerotten/nv410m-linux/main/install.sh) && [ -n "$installer" ] && sh -c "$installer" nv410m-install insp1rerotten
 ```
 
-Для контрольного запуска добавьте `--check` после `"$owner"`. Из уже
+Для контрольного запуска добавьте `--check` после `insp1rerotten`. Из уже
 скачанного исходного дерева интернет и `curl` не нужны:
 
 ```sh
@@ -56,13 +51,12 @@ Sober сначала нужно запустить один раз в режим
 На машине с 2–4 ГБ ОЗУ используется `-j1`.
 
 ```sh
-sh install.sh --check --with-module
-sh install.sh --with-module
-~/.local/bin/nv410m status
+installer=$(curl -fsSL https://raw.githubusercontent.com/insp1rerotten/nv410m-linux/main/install.sh) && [ -n "$installer" ] && sh -c "$installer" nv410m-install insp1rerotten --with-module
 ```
 
-В варианте `sh -c "$installer" nv410m-install "$owner"` опция `--with-module`
-передаётся после имени владельца. Сборка идёт во временном каталоге;
+Для контрольного запуска добавьте `--check`. Из исходного дерева используйте
+`sh install.sh --with-module`, а для проверки установленной версии —
+`~/.local/bin/nv410m status`. Сборка идёт во временном каталоге;
 профили и проверенный `.ko` появляются в `~/.local/share/nv410m-linux/`.
 Это **пользовательская установка файла**: установщик не помещает `.ko` в
 `/lib/modules`, не загружает его, не меняет загрузку штатного Nouveau,

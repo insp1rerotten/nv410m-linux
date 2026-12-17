@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+set -eu
+export PYTHONDONTWRITEBYTECODE=1
+
+launcher=$(readlink -f -- "$0")
+root=${launcher%/*}
+case ${1:-check} in
+    check|sober|osu|restore) exec python3 "$root/gf119/games.py" "${1:-check}" ;;
+    preflight) shift; exec python3 "$root/gf119/preflight.py" "$@" ;;
+    status|uninstall) exec sh "$root/install.sh" "--$1" ;;
+    -h|--help)
+        printf '%s\n' 'nv410m [check|preflight|sober|osu|restore|status|uninstall]'
+        ;;
+    *) printf '%s\n' 'Неизвестная команда; см. nv410m --help.' >&2; exit 2 ;;
+esac

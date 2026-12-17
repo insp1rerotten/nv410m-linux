@@ -1,0 +1,6 @@
+/target/gf119/module/
+/target/gf119/test_scratch
+*.ko
+*.o
+*.pyc
+__pycache__/

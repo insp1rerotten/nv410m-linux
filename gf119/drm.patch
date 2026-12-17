@@ -1,0 +1,245 @@
+--- a/Kbuild
++++ b/Kbuild
+@@ -11,7 +11,11 @@
+ 
+ # NVIF - NVKM interface library (NVKM user interface also defined here)
+ #- code also used by various userspace tools/tests
++ifeq ($(NV410M_FULL),1)
+ include $(src)/nvkm/Kbuild
++else
++include $(src)/nvkm-gf119.mk
++endif
+ nouveau-y += $(nvkm-y)
+ 
+ # DRM - general
+@@ -69,4 +73,14 @@
+ nouveau-y += nv84_fence.o
+ nouveau-y += nvc0_fence.o
+ 
+-obj-$(CONFIG_DRM_NOUVEAU) += nouveau.o
++# Debian backports the DRM scheduler API within the 6.12 series.
++nv410m-sched-header := $(srctree)/include/drm/gpu_scheduler.h
++ifneq ($(shell grep -q '^struct drm_sched_init_args {' $(nv410m-sched-header) && echo y),)
++CFLAGS_nouveau_sched.o += -DNV410M_HAVE_DRM_SCHED_INIT_ARGS
++endif
++ifneq ($(shell sed -n '/^int drm_sched_job_init(/,/);/p' $(nv410m-sched-header) | grep -qw drm_client_id && echo y),)
++CFLAGS_nouveau_sched.o += -DNV410M_HAVE_DRM_SCHED_CLIENT_ID
++endif
++nv410m-y := $(nouveau-y)
++nv410m-m := $(nouveau-m)
++obj-m += nv410m.o
+--- a/nouveau_abi16.c
++++ b/nouveau_abi16.c
+@@ -225,6 +225,7 @@
+ 		nouveau_abi16_chan_fini(abi16, chan);
+ 	}
+ 
++	kfree_sensitive(abi16->scratch);
+ 	kfree(cli->abi16);
+ 	cli->abi16 = NULL;
+ }
+--- a/nouveau_abi16.h
++++ b/nouveau_abi16.h
+@@ -33,6 +33,7 @@
+ 	struct nouveau_cli *cli;
+ 	struct list_head channels;
+ 	struct list_head objects;
++	struct nv410m_scratch *scratch; /* protected by cli->mutex */
+ };
+ 
+ struct nouveau_abi16 *nouveau_abi16_get(struct drm_file *);
+--- a/nouveau_drm.c
++++ b/nouveau_drm.c
+@@ -838,6 +838,20 @@
+ 	}
+ }
+ 
++static const struct pci_device_id nouveau_drm_pci_table[] = {
++	{
++		PCI_DEVICE(PCI_VENDOR_ID_NVIDIA, 0x1054),
++		.class = PCI_BASE_CLASS_DISPLAY << 16,
++		.class_mask = 0xff << 16,
++	},
++	{
++		PCI_DEVICE(PCI_VENDOR_ID_NVIDIA, 0x1055),
++		.class = PCI_BASE_CLASS_DISPLAY << 16,
++		.class_mask = 0xff << 16,
++	},
++	{}
++};
++
+ static int nouveau_drm_probe(struct pci_dev *pdev,
+ 			     const struct pci_device_id *pent)
+ {
+@@ -846,6 +860,10 @@
+ 	const struct drm_format_info *format;
+ 	int ret;
+ 
++	/* Reject dynamic IDs outside the 410M PCI table before touching BARs. */
++	if (!pci_match_id(nouveau_drm_pci_table, pdev))
++		return -ENODEV;
++
+ 	if (vga_switcheroo_client_probe_defer(pdev))
+ 		return -EPROBE_DEFER;
+ 
+@@ -1340,21 +1358,6 @@
+ 	.patchlevel = DRIVER_PATCHLEVEL,
+ };
+ 
+-static struct pci_device_id
+-nouveau_drm_pci_table[] = {
+-	{
+-		PCI_DEVICE(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID),
+-		.class = PCI_BASE_CLASS_DISPLAY << 16,
+-		.class_mask  = 0xff << 16,
+-	},
+-	{
+-		PCI_DEVICE(PCI_VENDOR_ID_NVIDIA_SGS, PCI_ANY_ID),
+-		.class = PCI_BASE_CLASS_DISPLAY << 16,
+-		.class_mask  = 0xff << 16,
+-	},
+-	{}
+-};
+-
+ static void nouveau_display_options(void)
+ {
+ 	DRM_DEBUG_DRIVER("Loading Nouveau with parameters:\n");
+@@ -1478,5 +1481,5 @@
+ 
+ MODULE_DEVICE_TABLE(pci, nouveau_drm_pci_table);
+ MODULE_AUTHOR(DRIVER_AUTHOR);
+-MODULE_DESCRIPTION(DRIVER_DESC);
++MODULE_DESCRIPTION("GeForce 410M GF119 (Nouveau DRM/KMS, nvdriver-410m)");
+ MODULE_LICENSE("GPL and additional rights");
+--- a/nouveau_gem.c
++++ b/nouveau_gem.c
+@@ -39,6 +39,12 @@
+ #include <nvif/class.h>
+ #include <nvif/push206e.h>
+ 
++#include "nv410m_scratch.h"
++
++static bool submit_cache = true;
++module_param(submit_cache, bool, 0444);
++MODULE_PARM_DESC(submit_cache, "Reuse small GEM_PUSHBUF descriptor arrays per DRM client");
++
+ static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+@@ -760,6 +766,7 @@
+ 	struct nouveau_abi16_chan *temp;
+ 	struct nouveau_drm *drm = nouveau_drm(dev);
+ 	struct drm_nouveau_gem_pushbuf *req = data;
++	struct nv410m_scratch *scratch;
+ 	struct drm_nouveau_gem_pushbuf_push *push;
+ 	struct drm_nouveau_gem_pushbuf_reloc *reloc = NULL;
+ 	struct drm_nouveau_gem_pushbuf_bo *bo;
+@@ -812,14 +819,23 @@
+ 		return nouveau_abi16_put(abi16, -EINVAL);
+ 	}
+ 
+-	push = u_memcpya(req->push, req->nr_push, sizeof(*push));
+-	if (IS_ERR(push))
+-		return nouveau_abi16_put(abi16, PTR_ERR(push));
+-
+-	bo = u_memcpya(req->buffers, req->nr_buffers, sizeof(*bo));
+-	if (IS_ERR(bo)) {
+-		u_free(push);
+-		return nouveau_abi16_put(abi16, PTR_ERR(bo));
++	lockdep_assert_held(&cli->mutex);
++	scratch = submit_cache ? nv410m_get_scratch(abi16, req) : NULL;
++	if (scratch) {
++		if (nv410m_copy_submit(scratch, req))
++			return nouveau_abi16_put(abi16, -EFAULT);
++		push = scratch->push;
++		bo = scratch->bo;
++	} else {
++		push = u_memcpya(req->push, req->nr_push, sizeof(*push));
++		if (IS_ERR(push))
++			return nouveau_abi16_put(abi16, PTR_ERR(push));
++
++		bo = u_memcpya(req->buffers, req->nr_buffers, sizeof(*bo));
++		if (IS_ERR(bo)) {
++			u_free(push);
++			return nouveau_abi16_put(abi16, PTR_ERR(bo));
++		}
+ 	}
+ 
+ 	/* Ensure all push buffers are on validate list */
+@@ -965,8 +981,10 @@
+ out_prevalid:
+ 	if (!IS_ERR(reloc))
+ 		u_free(reloc);
+-	u_free(bo);
+-	u_free(push);
++	if (!scratch) {
++		u_free(bo);
++		u_free(push);
++	}
+ 
+ out_next:
+ 	if (chan->dma.ib_max) {
+--- a/nvkm/subdev/bios/shadowrom.c
++++ b/nvkm/subdev/bios/shadowrom.c
+@@ -74,7 +74,7 @@
+ 	if (device->card_type == NV_40 && device->chipset >= 0x4c)
+ 		return ERR_PTR(-ENODEV);
+ 
+-	priv = kzalloc_obj(*priv);
++	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+ 	if (!priv)
+ 		return ERR_PTR(-ENOMEM);
+ 
+--- a/nouveau_sched.c
++++ b/nouveau_sched.c
+@@ -86,9 +86,11 @@
+ 		}
+ 	}
+ 
+-	ret = drm_sched_job_init(&job->base, &sched->entity,
+-				 args->credits, NULL,
+-				 job->file_priv->client_id);
++	ret = drm_sched_job_init(&job->base, &sched->entity, args->credits, NULL
++#ifdef NV410M_HAVE_DRM_SCHED_CLIENT_ID
++				 , job->file_priv->client_id
++#endif
++				 );
+ 	if (ret)
+ 		goto err_free_chains;
+ 
+@@ -409,6 +411,7 @@
+ {
+ 	struct drm_gpu_scheduler *drm_sched = &sched->base;
+ 	struct drm_sched_entity *entity = &sched->entity;
++#ifdef NV410M_HAVE_DRM_SCHED_INIT_ARGS
+ 	struct drm_sched_init_args args = {
+ 		.ops = &nouveau_sched_ops,
+ 		.num_rqs = DRM_SCHED_PRIORITY_COUNT,
+@@ -417,6 +420,7 @@
+ 		.name = "nouveau_sched",
+ 		.dev = drm->dev->dev
+ 	};
++#endif
+ 	int ret;
+ 
+ 	if (!wq) {
+@@ -428,9 +432,17 @@
+ 		sched->wq = wq;
+ 	}
+ 
+-	args.submit_wq = wq,
+-
++#ifdef NV410M_HAVE_DRM_SCHED_INIT_ARGS
++	args.submit_wq = wq;
+ 	ret = drm_sched_init(drm_sched, &args);
++#else
++	/* The Linux 6.12.48 Nouveau call uses only the kernel priority queue. */
++	ret = drm_sched_init(drm_sched, &nouveau_sched_ops, wq,
++			     DRM_SCHED_PRIORITY_KERNEL + 1,
++			     credit_limit, 0,
++			     msecs_to_jiffies(NOUVEAU_SCHED_JOB_TIMEOUT_MS),
++			     NULL, NULL, "nouveau_sched", drm->dev->dev);
++#endif
+ 	if (ret)
+ 		goto fail_wq;
+ 
